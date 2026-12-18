@@ -1,0 +1,86 @@
+name: .NET package licences
+description: Before you update a NuGet package, see whether its newer version changes licence, and stop the build if it does.
+author: Digitapulia
+branding:
+  icon: package
+  color: purple
+inputs:
+  api-key:
+    description: Your digitapulia.tech API key, stored as a secret. When it is empty, as in a pull request from a fork, the check is skipped.
+    required: false
+    default: ''
+  working-directory:
+    description: The folder that holds your solution or project.
+    required: false
+    default: '.'
+  fail-on-change:
+    description: Stop the build when a newer version of a package changes licence.
+    required: false
+    default: 'true'
+outputs:
+  changes:
+    description: How many packages have a newer version with a different licence.
+    value: ${{ steps.check.outputs.changes }}
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        DIGITAPULIA_TECH_API_KEY: ${{ inputs.api-key }}
+        FAIL_ON_CHANGE: ${{ inputs.fail-on-change }}
+      run: |
+        if [ -z "$DIGITAPULIA_TECH_API_KEY" ]; then
+          echo "::notice title=.NET package licences::No API key reached this step, so the check was skipped. A pull request from a fork does not receive secrets. Get a key: https://digitapulia.tech/en/products/net-package-licences/"
+          exit 0
+        fi
+        cartella="$RUNNER_TEMP/net-package-licences"
+        mkdir -p "$cartella"
+        dotnet restore
+        dotnet list package --outdated --format json > "$cartella/packages.json"
+        jq '{pacchetti: ([.projects[].frameworks[]?.topLevelPackages[]? | {id, da: .resolvedVersion, a: .latestVersion}] | unique_by(.id))}' "$cartella/packages.json" > "$cartella/request.json"
+        for tentativo in 1 2 3; do
+          rm -f "$cartella/response.json" "$cartella/headers.txt"
+          stato=$(curl -sS -A "digitapulia-net-package-licences/1.0.0" -o "$cartella/response.json" -D "$cartella/headers.txt" -w '%{http_code}' https://digitapulia.tech/api/licenze-net/verifica/ \
+            -H "Authorization: Bearer $DIGITAPULIA_TECH_API_KEY" \
+            -H "Accept-Language: en" \
+            -H "Content-Type: application/json" \
+            --data @"$cartella/request.json")
+          errore=$(jq -r '.errore // empty' "$cartella/response.json" 2>/dev/null || true)
+          if [ "$stato" != 429 ] || [ "$errore" != raffica ] || [ "$tentativo" = 3 ]; then break; fi
+          attesa=$(awk 'tolower($1) == "retry-after:" { print $2 + 0; exit }' "$cartella/headers.txt")
+          sleep "${attesa:-60}"
+        done
+        if [ "$stato" != 200 ]; then
+          case "$errore" in
+            chiave) echo "::error title=.NET package licences::digitapulia.tech did not accept the API key (401). Check the secret, or create a key in your account: https://digitapulia.tech/en/account/" ;;
+            prodotto) echo "::error title=.NET package licences::The business of this API key has not bought .NET package licences (402). Buy it here: https://digitapulia.tech/en/products/net-package-licences/" ;;
+            pacchetto) echo "::error title=.NET package licences::The 5000 calls for the billing month ending $(jq -r .fine "$cartella/response.json") are used up. To continue, see $(jq -r .consumi "$cartella/response.json")" ;;
+            tetto) echo "::error title=.NET package licences::The spending cap for the billing month ending $(jq -r .fine "$cartella/response.json") has been reached. To continue, see $(jq -r .consumi "$cartella/response.json")" ;;
+            *) echo "::error title=.NET package licences::digitapulia.tech answered $stato $errore $(jq -r '.richiesta // empty' "$cartella/response.json" 2>/dev/null)" ;;
+          esac
+          exit 1
+        fi
+        cambi=$(jq '[.pacchetti[] | select(.cambia == true)] | length' "$cartella/response.json")
+        ignote=$(jq '[.pacchetti[] | select(.cambia == null)] | length' "$cartella/response.json")
+        echo "changes=$cambi" >> "$GITHUB_OUTPUT"
+        {
+          echo "### .NET package licences"
+          echo
+          if [ "$cambi" = 0 ]; then
+            echo "No newer version changes licence."
+          else
+            echo "| Package | Version | Newer version | Licence | Newer licence |"
+            echo "|---|---|---|---|---|"
+            jq -r '.pacchetti[] | select(.cambia == true) | "| \(.id) | \(.da.versione) | \(.a.versione) | \(.da.licenza) | \(.a.licenza) |"' "$cartella/response.json"
+          fi
+          if [ "$ignote" != 0 ]; then
+            echo
+            echo "$ignote packages are new to digitapulia.tech and their licences are being read: run the check again in an hour."
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+        livello=warning
+        if [ "$FAIL_ON_CHANGE" = true ]; then livello=error; fi
+        jq -r --arg livello "$livello" '.pacchetti[] | select(.cambia == true) | "::\($livello) title=Licence changes::\(.id) \(.da.versione) → \(.a.versione): \(.da.licenza) → \(.a.licenza)"' "$cartella/response.json"
+        if [ "$FAIL_ON_CHANGE" = true ] && [ "$cambi" != 0 ]; then exit 1; fi
